@@ -5,7 +5,7 @@
 // Doc hint: I usually place the copilot, Dockerfile and `.env` and dialogue files into project assistant folder
 // Doc hint: standard LLM Providers are just for example, you may use any provider supported by Koog
 @file:CompilerOptions("-jvm-target", "17")
-@file:DependsOn("ru.fiddlededee.mycopilot:my-copilot-models:1.2.0")
+@file:DependsOn("ru.fiddlededee.mycopilot:my-copilot-models:1.2.2")
 @file:DependsOn("org.jetbrains.kotlinx:kotlinx-serialization-json:1.11.0")
 @file:DependsOn("ai.koog:prompt-executor-dashscope-client-jvm:1.3.0-beta")
 @file:DependsOn("ai.koog:prompt-executor-openrouter-client-jvm:1.3.0")
@@ -34,6 +34,8 @@ import ai.koog.agents.core.tools.reflect.ToolSet
 import ai.koog.prompt.executor.clients.dashscope.DashscopeLLMClient
 import ai.koog.prompt.executor.model.PromptExecutor
 import io.ktor.client.HttpClient
+import io.ktor.client.plugins.HttpRequestRetry
+import io.ktor.client.plugins.HttpTimeout
 import io.ktor.client.engine.cio.CIO
 import ai.koog.http.client.ktor.KtorKoogHttpClient
 import ai.koog.prompt.Prompt
@@ -53,6 +55,7 @@ import io.ktor.client.plugins.sse.SSESession
 import io.ktor.client.request.HttpRequestPipeline
 import io.ktor.client.statement.HttpResponseContainer
 import io.ktor.client.statement.HttpResponsePipeline
+import ai.koog.prompt.llm.LLModel
 
 import io.ktor.sse.ServerSentEvent
 import io.ktor.util.AttributeKey
@@ -95,7 +98,7 @@ import ru.fiddlededee.mycopilot.models.generateSchema
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 
-val version="v1.2.1"
+val version = "v1.3.1"
 
 data class ProviderTuning(
     val clientClass: KClass<out AbstractOpenAILLMClient<*, *>>,
@@ -103,6 +106,127 @@ data class ProviderTuning(
     val chatCompletionsPath: String? = null,
     val requestModifier: (MutableMap<String, JsonElement>) -> Unit = {},
 )
+
+data class LLMs(
+    val general: String,
+    val search: String? = null,
+    val vision: String? = null,
+    val thinking: Boolean = false
+)
+
+
+// ========== Provider Configuration =============
+
+class ProviderConfig(
+    val tuning: ProviderTuning,
+    val searchTuning: ProviderTuning = tuning,
+    val model: () -> LLModel,
+    val searchModel: () -> LLModel = model,
+    val imageModel: () -> LLModel = model,
+)
+
+// ========== Provider instances =============
+
+val kodikConfig = ProviderConfig(
+    tuning = ProviderTuning(
+        clientClass = OpenRouterLLMClient::class,
+        baseUrl = "https://api.kodikrouter.ru",
+        chatCompletionsPath = "v1/chat/completions",
+        requestModifier = { map ->
+            if (llms().thinking) {
+                map["enable_thinking"] = JsonPrimitive(true)
+            }
+        }
+    ),
+    searchTuning = ProviderTuning(
+        clientClass = OpenRouterLLMClient::class,
+        baseUrl = "https://api.kodikrouter.ru",
+        chatCompletionsPath = "v1/chat/completions",
+        requestModifier = { map ->
+            if (llms().thinking) {
+                map["enable_thinking"] = JsonPrimitive(true)
+            }
+            map["plugins"] = JsonArray(
+                listOf(JsonObject(mapOf("id" to JsonPrimitive("web"))))
+            )
+        }
+    ),
+    model = {
+        OpenRouterModels.Qwen2_5.copy(
+            id = llms().general,
+            capabilities = CModels().standardCapabilities
+        )
+    },
+    searchModel = {
+        OpenRouterModels.Qwen2_5.copy(
+            id = llms().search ?: llms().general,
+            capabilities = CModels().standardCapabilities
+        )
+    },
+    imageModel = {
+        OpenRouterModels.Qwen2_5.copy(
+            id = llms().vision ?: llms().general,
+            capabilities = CModels().standardCapabilities
+        )
+    }
+)
+
+val dashscopeConfig = ProviderConfig(
+    tuning = ProviderTuning(
+        clientClass = DashscopeLLMClient::class,
+        requestModifier = { map ->
+            if (llms().thinking) {
+                map["enable_thinking"] = JsonPrimitive(true)
+            }
+        }
+    ),
+    searchTuning = ProviderTuning(
+        clientClass = DashscopeLLMClient::class,
+        requestModifier = { map ->
+            map["enable_thinking"] = JsonPrimitive(true)
+            map["enable_search"] = JsonPrimitive(true)
+            map["search_options"] = JsonObject(
+                mapOf(
+                    "search_strategy" to JsonPrimitive("agent"),
+                    "forced_search" to JsonPrimitive(true)
+                )
+            )
+        }
+    ),
+    model = {
+        DashscopeModels.QWEN3_MAX.copy(
+            id = llms().general,
+            capabilities = CModels().standardCapabilities
+        )
+    },
+    searchModel = {
+        DashscopeModels.QWEN3_MAX.copy(
+            id = llms().search ?: llms().general,
+            capabilities = CModels().standardCapabilities
+        )
+    },
+    imageModel = {
+        DashscopeModels.QWEN3_MAX.copy(
+            id = llms().vision ?: llms().general,
+            capabilities = CModels().standardCapabilities
+        )
+    }
+)
+
+// ========== Active configuration =============
+
+val providerConfigs = mapOf(
+    "kodik" to kodikConfig,
+    "dashscope" to dashscopeConfig
+)
+
+fun currentConfig(): ProviderConfig {
+    val envConfig = dotenv()["LLM_PROVIDER_CONFIG"] ?: "kodik"
+    return providerConfigs[envConfig] ?: run {
+        println("Warning: Unknown provider config '$envConfig', using default 'kodik'")
+        providerConfigs["kodik"]!!
+    }
+}
 
 val llmCommon = LlmCommon()
 
@@ -115,6 +239,16 @@ class LlmCommon {
         val factory = HttpClient(CIO) {
             install(RequestModifierPlugin(tuning.requestModifier))
             install(ResponseChunkLoggerPlugin())
+            install(HttpRequestRetry) {
+                retryOnServerErrors(maxRetries = 3)
+                retryOnException(maxRetries = 3, retryOnTimeout = true)
+                exponentialDelay(base = 2.0, maxDelayMs = 10_000)
+            }
+            install(HttpTimeout) {
+                requestTimeoutMillis = 120_000
+                connectTimeoutMillis = 15_000
+                socketTimeoutMillis = 60_000
+            }
         }.let { KtorKoogHttpClient.Factory(it) }
 
         return when (tuning.clientClass) {
@@ -244,10 +378,12 @@ class LlmCommon {
     }
 
     inline fun <reified T> correctJson(jsonString: String): T? = runBlocking {
-        ru.fiddlededee.mycopilot.models.correctJson(
+        // Release hint 1.3.1 LLM fallback didn't work without generic
+        ru.fiddlededee.mycopilot.models.correctJson<T>(
             jsonString = jsonString,
-            executor = executor(providerTuning()),
-            model = currentModel()
+            executor = executor(currentConfig().tuning),
+            model = currentConfig().model(),
+            logger = { info("correctJson: $it") }
         )
     }
 
@@ -461,6 +597,10 @@ class Prompts {
     }
 
     fun KFunction<*>.description(): String? = toolPromptRegistry[this]
+
+    fun getDescriptionByName(name: String): String? =
+        toolPromptRegistry.entries.firstOrNull { it.key.name == name }?.value
+
     infix fun String.from(func: KFunction<*>): String {
         val validParams = func.parameters.asSequence()
             .filter { it.kind == KParameter.Kind.VALUE && it.name != null }
@@ -479,7 +619,9 @@ class Prompts {
 
             - ${"path" from this} -- absolute path to the file
             - ${"readLimit" from this} -- tool returns first maxSizeText characters
-              recommended value to start with is ${startReadLimit()}""".trimIndent()
+              recommended value to start with is ${startReadLimit()}
+
+            IMPORTANT: If the file is truncated, call this tool again with a larger readLimit value to read more content.""".trimIndent()
         }
 
         MainAgentTools::readDirectory.defineDescription {
@@ -496,13 +638,18 @@ class Prompts {
 
         MainAgentTools::modifyFile.defineDescription {
             val schema = generateSchema<ModificationList>()
+            val allowedPaths = directModificationPathList()
+            val pathRestriction = if (allowedPaths.isNotEmpty()) {
+                val pathListText = allowedPaths.joinToString("\n") { "  - $it" }
+                "\n- The file path must fall within one of the allowed directories:\n$pathListText"
+            } else ""
             """
             Modifies a file by applying a list of modifications.
             The modifications are provided as a JSON string that must conform to the schema below.
 
             ### Params
 
-            - ${"filePath" from this} -- absolute path to the file to create/modify
+            - ${"filePath" from this} -- absolute path to the file to modify
 
             - ${"modificationsJson" from this} -- JSON string containing the list of modifications.
               Must conform to the following JSON schema:
@@ -516,8 +663,11 @@ class Prompts {
             - Modifications must NOT overlap (disjoint ranges/points)
             - Sort modifications by startLine in descending order (highest line numbers first)
             - Line numbers should refer to the ORIGINAL file state
-            - Try to use this tool after you understand all needed changes to avoid running
-              this tool twice against the same file
+            - Try to complete all analysis and file reading before making modifications
+            - Prefer SMALL modifications per call rather than one huge diff
+            - After modifying a file, you MUST read it to verify the changes
+              and update your understanding of line numbers
+            - The file must exist. To create a new file, use createFile.$pathRestriction
             """.trimIndent()
         }
 
@@ -532,6 +682,41 @@ class Prompts {
 
             - ${"question" from this} -- the clarifying question to ask the user
             """.trimIndent()
+        }
+
+        MainAgentTools::createFile.defineDescription {
+            val pathListText = directModificationPathList().joinToString("\n") { "  - $it" }
+            val rewriting = allowRewriting()
+            if (rewriting) {
+                """
+                Creates a new file or rewrites an existing file with the specified content.
+
+                ### Params
+                - ${"filePath" from this} -- absolute path to the file to create
+                - ${"content" from this} -- the full text content to write into the file (can be empty)
+
+                IMPORTANT:
+                - If the file exists, its content will be completely replaced.
+                - Parent directory MUST exist, otherwise an error is returned.
+                - The file path must fall within one of the allowed directories:
+                $pathListText
+                """.trimIndent()
+            } else {
+                """
+                Creates a new file with the specified content.
+                The file MUST NOT already exist — otherwise an error is returned.
+
+                ### Params
+                - ${"filePath" from this} -- absolute path to the file to create
+                - ${"content" from this} -- the full text content to write into the file (can be empty)
+
+                IMPORTANT:
+                - The file must NOT exist yet. To modify an existing file, use modifyFile.
+                - Parent directory MUST exist, otherwise an error is returned.
+                - The file path must fall within one of the allowed directories:
+                $pathListText
+                """.trimIndent()
+            }
         }
 
         MainAgentTools::searchInternet.defineDescription {
@@ -640,7 +825,7 @@ class MainAgentTools : ToolSet {
         val fullText = file.readText()
         val truncated = fullText.length > readLimit
         val rawText = fullText.take(readLimit)
-        val lines = rawText.lines() // разбиваем на строки
+        val lines = rawText.lines()
         val numberedContent = lines.mapIndexed { index, line ->
             "${index + 1}: $line"
         }.joinToString("\n")
@@ -648,7 +833,7 @@ class MainAgentTools : ToolSet {
                 "Each line is prefixed with the line number followed by a colon. " +
                 "For example, `1: println(\"first line\")` means line number one contains " +
                 "the code `println(\"first line\")`.\n\n"
-        val truncationMessage = if (truncated) "Returned only first $readLimit characters of the file.\n\n" else ""
+        val truncationMessage = if (truncated) "File was truncated. Total file size: ${fullText.length} characters. You requested $readLimit characters. To read more content, call this tool again with a larger readLimit value.\n\n" else ""
         return "$truncationMessage$lineNumberInstruction$numberedContent"
     }
 
@@ -723,22 +908,65 @@ class MainAgentTools : ToolSet {
     }
 
 
-
     private val proposalSubAgent = ProposalSubAgent()
 
     @Tool
     fun modifyFile(filePath: String, modificationsJson: String): String {
         val canonicalPath = File(filePath).absolutePath
-        val isDirect = directModificationPathList().any { path ->
+        val allowedPaths = directModificationPathList()
+
+        if (allowedPaths.isEmpty()) {
+            return proposalSubAgent.createProposal(filePath, modificationsJson)
+        }
+
+        val isAllowed = allowedPaths.any { path ->
             val absPath = File(path).absolutePath
             canonicalPath == absPath || canonicalPath.startsWith(absPath + File.separator)
         }
 
-        return if (isDirect) {
+        return if (isAllowed) {
             proposalSubAgent.applyDirectly(filePath, modificationsJson)
         } else {
-            proposalSubAgent.createProposal(filePath, modificationsJson)
+            "ERROR: Modification of file '$filePath' is not allowed. Allowed paths: ${allowedPaths.joinToString(", ")}"
         }
+    }
+
+    @Tool
+    fun createFile(filePath: String, content: String): String {
+        val canonicalPath = File(filePath).absolutePath
+        val allowedPaths = directModificationPathList()
+
+        if (allowedPaths.isEmpty()) {
+            return "ERROR: Creation of file '$filePath' is not allowed. Direct modification path list is empty."
+        }
+
+        val isAllowed = allowedPaths.any { path ->
+            val absPath = File(path).absolutePath
+            canonicalPath == absPath || canonicalPath.startsWith(absPath + File.separator)
+        }
+
+        if (!isAllowed) {
+            return "ERROR: Creation of file '$filePath' is not allowed. Allowed paths: ${allowedPaths.joinToString(", ")}"
+        }
+
+        val file = File(filePath)
+
+        val parentDir = file.parentFile
+        if (parentDir != null && !parentDir.exists()) {
+            return "ERROR: Parent directory '${parentDir.absolutePath}' does not exist."
+        }
+
+        if (file.exists()) {
+            if (allowRewriting()) {
+                file.writeText(content)
+                return "File ${file.absolutePath} was successfully overwritten"
+            } else {
+                return "ERROR: File '$filePath' already exists. Use modifyFile to modify existing files."
+            }
+        }
+
+        file.writeText(content)
+        return "File ${file.absolutePath} was successfully created"
     }
 
     @Tool
@@ -780,7 +1008,12 @@ class MainAgentTools : ToolSet {
 
     private fun runHostProcess(command: String): String {
         info("buildProject: running '$command'")
-        val processBuilder = ProcessBuilder("bash", "-c", command)
+        val isWindows = System.getProperty("os.name").lowercase().contains("win")
+        val processBuilder = if (isWindows) {
+            ProcessBuilder("cmd.exe", "/c", command)
+        } else {
+            ProcessBuilder("bash", "-c", command)
+        }
         val process = processBuilder.start()
 
         val stdout = StringBuilder()
@@ -797,7 +1030,7 @@ class MainAgentTools : ToolSet {
             }
         }
 
-        val timeoutSeconds = 60
+        val timeoutSeconds = 120
         val maxOutputLength = scriptOutputLimit()
         val finished = process.waitFor(timeoutSeconds.toLong(), TimeUnit.SECONDS)
         if (!finished) {
@@ -824,11 +1057,110 @@ class MainAgentTools : ToolSet {
     }
 }
 
+
+fun matchesFilter(toolName: String, filter: String): Boolean {
+    val entries = filter.split(Regex("[,;]")).map { it.trim() }.filter { it.isNotEmpty() }
+    val lowerName = toolName.lowercase()
+    val abbreviation = getToolAbbreviation(toolName)
+
+    val includes = entries.filter { !it.startsWith("-") }
+    val excludes = entries.filter { it.startsWith("-") }.map { it.removePrefix("-").lowercase() }
+
+    if (excludes.any { it == lowerName || it == abbreviation }) return false
+
+    if (includes.isEmpty()) return true
+
+    return includes.any { entry ->
+        val entryLower = entry.lowercase()
+        entryLower == lowerName || entryLower == abbreviation
+    }
+}
+
+fun getToolAbbreviation(toolName: String): String {
+    val first = toolName.firstOrNull()?.lowercase() ?: return ""
+    val upper = toolName.drop(1).filter { it.isUpperCase() }.lowercase()
+    val camelCase = first + upper
+    if (camelCase.length > 1) return camelCase
+
+    val snakeCase = toolName.split("_").mapNotNull { it.firstOrNull() }.joinToString("").lowercase()
+    if (snakeCase.length > 1) return snakeCase
+
+    return camelCase
+}
+
+class ToolRegistryWrapper(
+    val toolRegistry: ToolRegistry,
+    val toolsOnly: String? = null
+) {
+    fun tools(): List<ai.koog.agents.core.tools.ToolBase<*, *>> {
+        val all = toolRegistry.tools
+        if (toolsOnly == null) return all
+        return all.filter { tool -> matchesFilter(tool.name, toolsOnly) }
+    }
+}
+
+enum class McpTransportType {
+    SSE
+}
+
+fun parseMcpEnvValue(type: McpTransportType, urlAndTools: String): ToolRegistryWrapper {
+    val parts = urlAndTools.split("::", limit = 2)
+    val url = parts[0].trim()
+    val toolsOnly = if (parts.size > 1) parts[1].trim().takeIf { it.isNotEmpty() } else null
+    
+    val toolRegistry = runBlocking { McpToolRegistryProvider.fromSseUrl(url) }
+    
+    return ToolRegistryWrapper(toolRegistry, toolsOnly)
+}
+
+fun mcpWrappersFromEnv(): List<ToolRegistryWrapper> {
+    return dotenv().entries().mapNotNull { entry ->
+        val key = entry.key
+        val value = entry.value
+        when {
+            key.startsWith("MCP_SSE_") -> parseMcpEnvValue(McpTransportType.SSE, value)
+            else -> null
+        }
+    }
+}
+
+fun mcpWrappers(): List<ToolRegistryWrapper> {
+    val hardcoded = listOf<ToolRegistryWrapper>(
+        // ToolRegistryWrapper(
+        //     toolRegistry = McpToolRegistryProvider.fromSseUrl("http://127.0.0.1:64342/sse"),
+        //     toolsOnly = "rf;mf;text_search"
+        // )
+    )
+    val fromEnv = mcpWrappersFromEnv()
+    return hardcoded + fromEnv
+}
+
+val activeTools = run {
+    val mainTools = MainAgentTools().asTools()
+    val filter = toolsOnly()
+    val filteredMainTools = if (filter != null) {
+        mainTools.filter { tool -> matchesFilter(tool.name, filter) }
+    } else {
+        mainTools
+    }
+    val mcpTools = mcpWrappers().flatMap { it.tools() }
+    val allTools = filteredMainTools + mcpTools
+    info("Using tools: ${allTools.joinToString(", ") { it.name }}")
+    allTools
+}
+
+
 class ProposalSubAgent {
 
-    fun validateModifications(modifications: List<Modification>): String? {
+    fun validateModifications(modifications: List<Modification>, fileContent: String): String? {
+        val lineCount = fileContent.lines().size
         for ((index, mod) in modifications.withIndex()) {
             val label = "Modification #${index + 1} (${mod.type})"
+            mod.endLine?.let { end ->
+                if (end > lineCount) {
+                    return "$label: endLine=$end is out of bounds (file has $lineCount lines)"
+                }
+            }
             when (mod.type) {
                 ModificationType.APPEND -> {
                     if (mod.startLine == null) return "$label: startLine is required"
@@ -916,22 +1248,23 @@ class ProposalSubAgent {
 
     fun createProposal(originalFilePath: String, modificationsJson: String): String {
         val originalFile = File(originalFilePath)
+
+        if (!originalFile.exists()) {
+            return "ERROR: File '${originalFilePath}' does not exist. Use createFile to create new files."
+        }
+
         val proposalFile = File(
             originalFile.parentFile,
             "${originalFile.name}.proposal"
         )
         if (!proposalFile.exists()) {
-            if (originalFile.exists()) originalFile.copyTo(proposalFile, overwrite = true)
-            else {
-                originalFile.writeText("")
-                proposalFile.writeText("")
-            }
+            originalFile.copyTo(proposalFile, overwrite = true)
         }
 
         val modificationList = llmCommon.correctJson<ModificationList>(modificationsJson)
             ?: return "ERROR: Couldn't parse modifications JSON even after LLM correction"
 
-        val validationError = validateModifications(modificationList.modifications)
+        val validationError = validateModifications(modificationList.modifications, originalFile.readText())
         if (validationError != null) return "ERROR: $validationError"
 
         applyModifications(proposalFile, modificationList.modifications)
@@ -942,14 +1275,13 @@ class ProposalSubAgent {
         val originalFile = File(originalFilePath)
 
         if (!originalFile.exists()) {
-            originalFile.parentFile?.mkdirs()
-            originalFile.writeText("")
+            return "ERROR: File '${originalFilePath}' does not exist. Use createFile to create new files."
         }
 
         val modificationList = llmCommon.correctJson<ModificationList>(modificationsJson)
             ?: return "ERROR: Couldn't parse modifications JSON even after LLM correction"
 
-        val validationError = validateModifications(modificationList.modifications)
+        val validationError = validateModifications(modificationList.modifications, originalFile.readText())
         if (validationError != null) return "ERROR: $validationError"
 
         applyModifications(originalFile, modificationList.modifications)
@@ -976,7 +1308,7 @@ class SearchSubAgent {
     fun search(query: String): String {
         val answer = runBlocking {
             AIAgent(
-                promptExecutor = llmCommon.executor(searchProviderTuning()),
+                promptExecutor = llmCommon.executor(currentConfig().searchTuning),
                 strategy = functionalStrategy<String, String> { input ->
                     requestLLMStreaming(input).toList().toMessageResponse().parts
                         .filterIsInstance<MessagePart.Text>()
@@ -984,7 +1316,7 @@ class SearchSubAgent {
                 },
                 agentConfig = AIAgentConfig(
                     prompt = Prompt.build(id = "web-search") { system(systemPrompt) },
-                    model = searchModel(),
+                    model = currentConfig().searchModel(),
                     maxAgentIterations = 1
                 )
             ).run(query)
@@ -1018,8 +1350,8 @@ class FileAnalysisSubAgent {
             }
         }
         return runBlocking {
-            val executor = llmCommon.executor(providerTuning())
-            val response = executor.execute(prompt, currentModel())
+            val executor = llmCommon.executor(currentConfig().tuning)
+            val response = executor.execute(prompt, currentConfig().imageModel())
             response.parts
                 .filterIsInstance<MessagePart.Text>()
                 .joinToString("\n\n") { it.text }
@@ -1142,7 +1474,7 @@ class DockerSandbox {
 }
 
 fun mainAgent() = AIAgent(
-    promptExecutor = llmCommon.executor(providerTuning()),
+    promptExecutor = llmCommon.executor(currentConfig().tuning),
     strategy = functionalStrategy<String, String> { input ->
         llm().writeSession {
             for ((role, content) in llmCommon.run { parsePromptWithMarkers(input) }) {
@@ -1159,7 +1491,8 @@ fun mainAgent() = AIAgent(
         data class CallResult(
             val response: Message.Assistant,
             val toolCalls: List<MessagePart.Tool.Call>,
-            val shouldGoOn: Boolean
+            val shouldGoOn: Boolean,
+            val tokenBarrierExceeded: Boolean = false
         )
 
         class Hooker(private val context: AIAgentLLMContext) {
@@ -1184,11 +1517,6 @@ fun mainAgent() = AIAgent(
                     llmCommon.getToolCallArgs(llm(), "modifyFile", "filePath")
                         .filter { (msgNum, filePath) ->
                             val absFilePath = File(filePath).absolutePath
-                            val isDirectPath = directModificationPathList().any { directPath ->
-                                val absDirectPath = File(directPath).absolutePath
-                                absFilePath == absDirectPath || absFilePath.startsWith(absDirectPath + File.separator)
-                            }
-                            if (isDirectPath) return@filter false
                             val laterReads = llmCommon.getToolCallArgs(llm(), "readFile", "path")
                                 .filter { (readMsgNum, readPath) ->
                                     readMsgNum > msgNum && File(readPath).absolutePath == absFilePath
@@ -1284,7 +1612,7 @@ fun mainAgent() = AIAgent(
 
             private fun redactResponsePart(part: MessagePart.ResponsePart): MessagePart.ResponsePart = when (part) {
                 is MessagePart.Text -> part.copy(text = redaction.redactText(part.text))
-                else -> part  // Tool.Call.args НЕ трогаем — иначе сломаются инструменты
+                else -> part
             }
 
             private fun redactContentPart(part: MessagePart.ContentPart): MessagePart.ContentPart = when (part) {
@@ -1306,11 +1634,17 @@ fun mainAgent() = AIAgent(
                 "Iteration: $iteration, Input: ${response.metaInfo.inputTokensCount}, " +
                         "Output: ${response.metaInfo.outputTokensCount}"
             )
+            val barrier = tokenBarrier()
+            val inputTokens = response.metaInfo.inputTokensCount ?: 0
+            if (inputTokens > barrier) {
+                info("ERROR: Token barrier exceeded (" + inputTokens + " > " + barrier + ")")
+                return CallResult(response, emptyList(), false, tokenBarrierExceeded = true)
+            }
             val toolCalls = response.parts.filterIsInstance<MessagePart.Tool.Call>()
             val violations = hooker.beforeExecution(toolCalls)
             if (violations.isNotEmpty()) {
                 llm().writeSession {
-                    appendPrompt { user("RULE VIOLATION: ${violations.joinToString("; ")}") }
+                    appendPrompt { user("You've missed important step: ${violations.joinToString("; ")}") }
                 }
                 return CallResult(response, emptyList(), true)
             }
@@ -1319,8 +1653,19 @@ fun mainAgent() = AIAgent(
 
         var iteration = 1
         var lastResponse: Message.Assistant? = null
+        // Doc hint: <30 is of no interest to documentation, token barrier is of more importance
         while (iteration < 30) {
             val result = callAndLog(iteration)
+            if (result.tokenBarrierExceeded) {
+                val barrier = tokenBarrier()
+                val textAnswer = result.response.parts
+                    .filterIsInstance<MessagePart.Text>()
+                    .joinToString("\n\n") { it.text }
+                val errorMsg = "\n\n---\n\nERROR: Token barrier exceeded " +
+                        "(" + (result.response.metaInfo.inputTokensCount ?: 0) + " > " + barrier + "). " +
+                        "Please reduce the context size."
+                return@functionalStrategy textAnswer + errorMsg
+            }
             lastResponse = result.response
             if (result.toolCalls.isNotEmpty()) {
                 executeTools(result.toolCalls).let { results ->
@@ -1357,8 +1702,8 @@ fun mainAgent() = AIAgent(
     },
     agentConfig = AIAgentConfig(
         prompt = Prompt.build(id = "agent-1") {
-            val toolPrompts = currentTools().mapNotNull { toolRef ->
-                prompts.run { toolRef.description() } // .apply {println(this)}
+            val toolPrompts = activeTools.mapNotNull { tool ->
+                prompts.getDescriptionByName(tool.name) // .apply {println(this)}
             }.ifEmpty { null }?.joinToString("\n\n------\n\n")
             system(
                 "Ты агент-ассистент. Окажи максимальную поддержку" +
@@ -1366,18 +1711,14 @@ fun mainAgent() = AIAgent(
                         "Если в вопросе указаны относительные пути, ищи эти файлы здесь: ${basePath()}"
             )
         },
-        model = currentModel(),
+        model = currentConfig().model(),
 //        model = OpenAIModels.Chat.GPT5_4.copy(id = "qwen3.7-plus"),
 
         maxAgentIterations = 5
     ),
     toolRegistry = run {
-        val mcpRegistry = mcpTools()
         ToolRegistry {
-            tools(
-                MainAgentTools().asTools()
-                    .filter { tool -> currentTools().any { currentTool -> currentTool.name == tool.name } })
-            tools(mcpRegistry.tools)
+            tools(activeTools)
         }
     },
     installFeatures = {
@@ -1393,6 +1734,7 @@ fun mainAgent() = AIAgent(
 
 if (mainCycle()) run {
     System.setProperty("org.slf4j.simpleLogger.defaultLogLevel", "error")
+    System.setProperty("org.slf4j.simpleLogger.defaultLogLevel", "error")
     System.setProperty("org.slf4j.simpleLogger.log.ai.koog", "error")
     val promptFileObj = File(promptFilePath())
     if (!promptFileObj.exists()) {
@@ -1403,7 +1745,10 @@ if (mainCycle()) run {
         kotlin.system.exitProcess(1)
     }
     info("start $version")
-    val sandboxEnabled = currentTools().any { it.name == "runScript" }
+    val sandboxEnabled = activeTools.any { it.name == "runScript" }
+    if (activeTools.any { it.name == "createFile" } && directModificationPathList().isEmpty()) {
+        error("createFile tool is active but directModificationPathList is empty. Cannot proceed.")
+    }
     val sandbox = if (sandboxEnabled) DockerSandbox().also { it.start() } else null
     try {
         val response =
@@ -1426,94 +1771,53 @@ class CModels {
 }
 
 // ========== Tuning agent =============
-// Doc hint: to providers are payed special attention, because the work from Russia
+// Doc hint: these providers are payed special attention, because they work from Russia
 fun mainCycle() = true
 fun promptFilePath() = args[0]
 
 // Doc hint: Dashscope -- very cheap with their token plan, my preference
-//fun providerTuning() = ProviderTuning(clientClass = DashscopeLLMClient::class) {
-//    it["enable_thinking"] = JsonPrimitive(true)
-//}
-
-// Doc hint: why Kodik Router -- the simplest way to use LLM in Russia (IMHO)
-// Doc hint: OpenRouterLLMClient is used because its API is close to Kodik Router
-// Doc hint: These very setting have nothing in common with Open Router as a provider
-// Doc hint: Although it may be used with Open Router as a provider in the same way
-fun providerTuning() = ProviderTuning(
-    clientClass = OpenRouterLLMClient::class,
-    baseUrl = "https://api.kodikrouter.ru",
-    chatCompletionsPath = "v1/chat/completions"
-//    baseUrl = "https://api.selectel.ru",
-//    chatCompletionsPath = "aig/v1/chat/completions"
-)
-
 //Doc hint: settings are specific for Alibaba cloud provider
-//fun searchProviderTuning() = ProviderTuning(clientClass = DashscopeLLMClient::class) {
-//    it["enable_thinking"] = JsonPrimitive(true)
-//    it["enable_search"] = JsonPrimitive(true)
-//    it["search_options"] = JsonObject(
-//        mapOf(
-//            "search_strategy" to JsonPrimitive("agent"),
-//            "forced_search" to JsonPrimitive(true)
-//        )
-//    )
-//}
-
-//Doc hint: settings are specific for Kodik router
-fun searchProviderTuning() = ProviderTuning(
-    clientClass = OpenRouterLLMClient::class,
-    baseUrl = "https://api.kodikrouter.ru",
-    chatCompletionsPath = "v1/chat/completions"
-) {
-    it["plugins"] = JsonArray(
-        listOf(
-            JsonObject(mapOf("id" to JsonPrimitive("web"))),
-        )
-    )
-}
-
 fun showFileWhileReadingDirectoryIf(file: File): Boolean =
     !file.name.startsWith(".") && file.extension != "proposal"
 
 fun dockerVolumes() = mapOf(File("..").canonicalFile to "/workspace")
-fun startReadLimit() = 40000
+fun startReadLimit() = dotenv()["START_READ_LIMIT"]?.toIntOrNull() ?: 40000
 fun scriptOutputLimit() = 100000
+fun tokenBarrier(): Int = dotenv()["TOKEN_BARRIER"]?.toIntOrNull() ?: 100000
 
 // Doc hint: the example contents, in this case used to build documentation for this copilot
-fun predefinedCommand() = """
-    kotlin -version
-    curl https://raw.githubusercontent.com/fiddlededee/my-copilot/refs/heads/main/copilot-v2.main.kts
-    echo "ru.fiddlededee.mycopilot:my-copilot-models -> $(curl -s 'https://repo1.maven.org/maven2/ru/fiddlededee/mycopilot/my-copilot-models/maven-metadata.xml' | grep -o '<version>[^<]*</version>' | sed 's/<[^>]*>//g' | paste -sd, - | sed 's/^$/None/')"
-    """.trimIndent()
+fun predefinedCommand() = dotenv()["PREDEFINED_COMMAND"]
+    ?: "echo Hello from process"
 
-fun directModificationPathList() = listOf<String>(
-)
+fun directModificationPathList(): List<String> {
+    val hardcoded = listOf<String>(
+    )
+    val fromEnv = (dotenv()["DIRECT_MODIFICATION_PATH_LIST"] ?: "")
+        .split(";")
+        .map { it.trim() }
+        .filter { it.isNotEmpty() }
+    return (hardcoded + fromEnv).distinct()
+}
 
-//fun currentModel() = DashscopeModels.QWEN3_MAX.copy(id = "qwen3.7-plus", capabilities = CModels().standardCapabilities)
-// Doc hint: why 2_5? ask Koog, I use this syntax as it is very short))
-fun currentModel() =
-    OpenRouterModels.Qwen2_5.copy(id = "qwen/qwen3.7-plus", capabilities = CModels().standardCapabilities)
+fun allowRewriting(): Boolean {
+    val hasDirectPaths = directModificationPathList().isNotEmpty()
+    val filter = toolsOnly()
+    val hasModifyFile = if (filter == null) {
+        true
+    } else {
+        matchesFilter("modifyFile", filter)
+    }
+    return hasDirectPaths && !hasModifyFile
+}
 
-fun searchModel() = currentModel()
 fun basePath() = File("..").absolutePath
 
-// Doc hint: good idea to uncomment necessary tools for even each step in a dialogue
-fun currentTools() = setOf<KFunction<String>>(
-    MainAgentTools::readFile,
-    MainAgentTools::readDirectory,
-    MainAgentTools::modifyFile,
-    MainAgentTools::askForClarification,
-    MainAgentTools::searchInternet,
-    MainAgentTools::analyzeImage,
-    MainAgentTools::runPredefinedCommand,
-//    MainAgentTools::runScript
-)
+fun toolsOnly(): String? = dotenv()["TOOLS_ONLY"]
 
-// Doc hint: example of providing IntelliJ MCP server tools to the copilot, commented by default
-fun mcpTools(): ToolRegistry = runBlocking {
-    ToolRegistry {}
-//    McpToolRegistryProvider.fromTransport(
-//        transport = McpToolRegistryProvider.defaultSseTransport("http://127.0.0.1:64342/sse"),
-//        serverInfo = McpServerInfo()
-//    )
-}
+fun llms(): LLMs =
+    LLMs(
+        general = dotenv()["LLM_GENERAL"] ?: "qwen/qwen3.7-plus",
+        search = dotenv()["LLM_SEARCH"],
+        vision = dotenv()["LLM_VISION"],
+        thinking = dotenv()["LLM_THINKING"]?.toBoolean() ?: true
+    )

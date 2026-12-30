@@ -11,11 +11,9 @@ To render answer for this and further questions read the whole file (limit -- 10
 
 ## What `copilot-v2.main.kts` Is For
 
-This script is a **self-contained AI coding assistant** (a "copilot") written as a Kotlin script. It spins up an LLM-powered agent (via the Koog framework) that reads a dialogue from a Markdown file, iteratively calls an LLM, executes tools on the user's behalf, and writes the assistant's response back into the same file. The intended workflow is to place the script alongside a `Dockerfile`, a `.env`, and a dialogue `.md` file in a project's assistant folder, then trigger it from an IDE hotkey (IntelliJ External Tools or VS Code Tasks) — essentially giving you a one-button "talk to your AI assistant" experience inside any project.
+This script is a **self-contained AI coding assistant** (version v1.3.1) built on JetBrains' **Koog** agent framework. It runs as a Kotlin script that reads a dialogue/prompt file (typically `prompt.md`), feeds it to an LLM, and iteratively executes tool calls — reading files, modifying code, creating new files, searching the web, analyzing images, and running scripts inside a Docker sandbox — until the task is complete. The assistant's responses are appended back into the prompt file in a structured markdown format (`# As` / `# Us` markers), making the conversation persistent and reviewable.
 
-The agent is equipped with a toolkit for **file-system and code manipulation**: reading files (with numbered lines), browsing directories, modifying files via a structured JSON schema (with a "proposal" mechanism that writes changes to a `.proposal` copy first unless the target is on a trusted path), searching the internet through a dedicated sub-agent, analyzing images, and running bash scripts inside a Docker sandbox. It also enforces guardrails — e.g., a file must be read before it can be modified, and sensitive data (PII, API keys) is redacted from the prompt before it is sent to the LLM. Session reasoning and tool-call logs are persisted to a `monitoring-output` directory for observability.
-
-From an infrastructure standpoint, the script is **provider-agnostic** but ships with tuned presets for working from Russia (Kodik Router as an OpenRouter-compatible proxy, and Alibaba Dashscope as a cheap alternative). The LLM provider, model, tool set, and even MCP tool servers can be swapped by editing a small "tuning" section at the bottom of the file, making it a flexible, single-file alternative to heavier agent frameworks.
+The script is designed to be **highly configurable via `.env`**: you pick an LLM provider (Kodik/OpenRouter-compatible or Alibaba Dashscope), set model IDs, define which tools are active (`TOOLS_ONLY`), restrict file-modification paths (`DIRECT_MODIFICATION_PATH_LIST`), and optionally connect external tool servers via **MCP** (Model Context Protocol over SSE). It includes safety features such as PII/API-key **redaction** before sending prompts to the cloud, a **token barrier** to prevent runaway context growth, and a **read-before-modify enforcement rule** that blocks file edits unless the file was previously read by the agent. Sub-agents handle web search, image analysis, and file-modification proposals independently.
 
 # Us
 Draft a compact how to start guide for me, If I need to set up it in Windows and OpenIDE
@@ -26,134 +24,115 @@ Use your knowledge, internet search and read the whole file, don't read any othe
 
 The start guide should contain information on Kotlin, Java and OS version
 with which this documentation was built (since it is build with the
-same copilot)
+same copilot). It should describe all variables in `.env` file. It should also
+suggest user to take `.env` and Dockerfile from this project repository as a point to start with
 
 # As
 
-Now I have everything. Here's the compact how-to-start guide:
+## Quick-Start Guide: `copilot-v2.main.kts` on Windows + IntelliJ IDEA
 
 ---
 
-## How to Start `copilot-v2.main.kts` on Windows + OpenIDE
+## 1. Prerequisites — Versions This Script Was Built With
 
-### Prerequisites
-
-| Component | Version / Notes |
-|-----------|----------------|
-| **Java (JDK/JRE)** | **21** (this doc was built with JRE `21.0.9+10`). Minimum **17** (script targets JVM 17). |
-| **Kotlin** | **2.3.21** (this doc was built with `2.3.21-release-298`). Install via [SDKMAN](https://sdkman.io/), [Kotlin plugin for IntelliJ](https://kotlinlang.org/docs/tutorials/command-line.html), or standalone installer. The `kotlin` command must be on your `PATH`. |
-| **OS** | This doc was built on **Ubuntu (Linux)**. On **Windows** you additionally need **Git Bash** (or WSL) so that `bash` is available on `PATH` — the script shells out to `bash -c` for `runPredefinedCommand` and `runScript`. |
-| **Docker Desktop** | Required if you enable the `runScript` tool (sandboxed bash execution). |
-| **curl** | Pre-installed on Windows 10+; also available via Git Bash. |
+| Component | Version | Notes |
+|-----------|---------|-------|
+| **OS** | Ubuntu 24.04 (JRE `21.0.9+10-Ubuntu-125.04`) | This documentation was generated on Linux, but the script runs on **Windows** as well — just use backslash paths and ensure Docker Desktop is installed if you need the sandbox |
+| **Kotlin** | **2.3.21-release-298** | The script is a `.kts` file executed via `kotlin` CLI (Kotlin Script runner). Install from [kotlinlang.org](https://kotlinlang.org/docs/command-line.html) or via SDKMAN / IntelliJ bundled |
+| **Java (JRE/JDK)** | **21** (JVM target **17**) | The script declares `@file:CompilerOptions("-jvm-target", "17")`, so JDK 17+ is the minimum; JDK 21 is recommended |
+| **Docker** | Docker Desktop for Windows | Required **only** if you enable the `runScript` tool (sandboxed bash execution) |
 
 ---
 
-### Step 1 — Create the `assistant` folder
+## 2. Project Layout
+
+Place the following files into an **assistant folder** inside your project (e.g. `D:\my-projects\my-some-great-project\assistant\`):
 
 ```
 D:\my-projects\my-some-great-project\
 └── assistant\
-    ├── copilot-v2.main.kts   ← download from GitHub
-    ├── Dockerfile             ← minimal, e.g. "FROM ubuntu:22.04"
-    ├── .env                   ← your API keys (see below)
-    └── prompt.md              ← your dialogue file
+    ├── copilot-v2.main.kts   ← the script itself
+    ├── .env                   ← API keys & secrets
+    ├── Dockerfile             ← sandbox image definition (for runScript tool)
+    └── prompt.md              ← your dialogue / task file
 ```
 
-Download the script:
-```powershell
-mkdir D:\my-projects\my-some-great-project\assistant
-cd D:\my-projects\my-some-great-project\assistant
-curl -O https://raw.githubusercontent.com/fiddlededee/my-copilot/refs/heads/main/copilot-v2.main.kts
-```
+> **Tip:** Take the `.env` and `Dockerfile` from the [my-copilot repository](https://github.com/fiddlededee/my-copilot) as a ready-made starting point and adjust to your needs.
 
 ---
 
-### Step 2 — Create the `.env` file
+## 3. The `.env` File — All Variables
 
-The script reads API keys via `dotenv`. Create `assistant\.env`:
+The script uses [dotenv-kotlin](https://github.com/cdimascio/dotenv-kotlin) to load variables from a `.env` file located in the **working directory** (i.e. where you run the script from).
+
+| Variable | Purpose | Required when |
+|----------|---------|---------------|
+| **`ORKEY`** | API key for **OpenRouter-compatible** providers (Kodik Router, Selectel, or the real OpenRouter). Despite the name, it works with *any* OpenAI-compatible endpoint that the `OpenRouterLLMClient` adapter talks to. | `providerTuning()` uses `OpenRouterLLMClient` (default) |
+| **`DSKEY`** | API key for **Alibaba Dashscope** (Alibaba Cloud MaaS). Used for both chat and search when Dashscope is selected as provider. | `providerTuning()` or `searchProviderTuning()` uses `DashscopeLLMClient` |
+
+**Example `.env`:**
 
 ```env
-# For Kodik Router / OpenRouter (used by default):
-ORKEY=sk-or-v1-your-key-here
+# --- Pick ONE pair depending on your provider ---
 
-# For Dashscope (alternative, uncomment in script):
-# DSKEY=your-dashscope-key
+# For Kodik Router / OpenRouter / Selectel:
+ORKEY=
+
+# For Alibaba Dashscope (optional, if you switch to it):
+# DSKEY=
 ```
 
----
-
-### Step 3 — Create `prompt.md`
-
-This is your dialogue file. The script reads it, appends the assistant's response, and re-appends `# Us` at the end for the next round:
-
-```markdown
-# Us
-
-Hello! Please help me with my project.
-```
+> Only the key(s) for the provider(s) you actually use need to be present. The script reads them lazily at client-creation time.
 
 ---
 
-### Step 4 — Create `Dockerfile` (optional, only for `runScript` tool)
+## 4. Key Configuration Points in the Script
 
-```dockerfile
-FROM ubuntu:22.04
-RUN apt-get update && apt-get install -y bash curl
-WORKDIR /workspace
-```
+These are **functions at the bottom of the file** you may want to tweak:
 
----
-
-### Step 5 — Configure OpenIDE External Tool
-
-In **IntelliJ / OpenIDE**:
-
-1. **File → Settings → Tools → External Tools**
-2. Click **+** to add a new tool:
-
-| Field | Value |
-|-------|-------|
-| **Name** | `My Copilot` |
-| **Program** | `kotlin` |
-| **Arguments** | `copilot-v2.main.kts prompt.md` |
-| **Working directory** | `D:\my-projects\my-some-great-project\assistant` |
-
-3. Assign a **hotkey** (e.g. `Ctrl+Shift+C`) via **Settings → Keymap → search "My Copilot"**.
+| Function | What it controls | Default |
+|----------|-----------------|---------|
+| `providerTuning()` | Main LLM provider & endpoint | Kodik Router (`api.kodikrouter.ru`) |
+| `searchProviderTuning()` | Web-search provider | Kodik Router with `web` plugin |
+| `currentModel()` | Model ID & capabilities | `qwen/qwen3.7-plus` |
+| `searchModel()` | Model for search sub-agent | Same as `currentModel()` |
+| `currentTools()` | **Active tools** — comment/uncomment as needed | All except `runScript` |
+| `directModificationPathList()` | Paths where files are modified **directly** (not via `.proposal`) | Empty (all edits go to `.proposal` files) |
+| `dockerVolumes()` | Host → container volume mounts for sandbox | `..` → `/workspace` |
+| `mcpTools()` | External MCP tool servers (SSE) | Empty (IntelliJ MCP example is commented) |
 
 ---
 
-### Step 6 — Tune the script (optional)
+## 5. Running from IntelliJ IDEA (OpenIDE)
 
-At the bottom of `copilot-v2.main.kts`, adjust the tuning section:
-
-- **LLM Provider**: By default it uses **Kodik Router** (OpenRouter-compatible API). Switch to **Dashscope** or **OpenRouter** by uncommenting the relevant `providerTuning()` block.
-- **Model**: Default is `qwen/qwen3.7-plus`. Change `currentModel()` as needed.
-- **Tools**: Uncomment `MainAgentTools::runScript` in `currentTools()` to enable Docker sandbox.
-- **MCP Tools**: Uncomment the `McpToolRegistryProvider` block to connect IntelliJ MCP server tools.
+1. **Open the project** `D:\my-projects\my-some-great-project` in IntelliJ IDEA.
+2. **Set the working directory** for the run configuration to `D:\my-projects\my-some-great-project\assistant` (so `.env` and `Dockerfile` are found).
+3. **Create an External Tool** (or a Run Configuration → Kotlin Script):
+   - **Program:** `kotlin`
+   - **Arguments:** `copilot-v2.main.kts prompt.md`
+   - **Working directory:** `$ProjectFileDir$\assistant`
+4. **Assign a hotkey** (e.g. `Ctrl+Shift+P`) via *Settings → Keymap → External Tools*.
+5. Write your task in `prompt.md`, hit the hotkey — the agent reads the file, works, and appends its response right into `prompt.md`.
 
 ---
 
-### Step 7 — Run
+## 6. Quick Sanity Check
 
-Press your hotkey (or run manually):
+Before your first real run, verify the environment from a terminal in the `assistant` folder:
 
 ```powershell
 cd D:\my-projects\my-some-great-project\assistant
+kotlin -version          # expect 2.3.x
+java -version            # expect 21.x
+docker --version         # only if using runScript
+```
+
+Then launch:
+
+```powershell
 kotlin copilot-v2.main.kts prompt.md
 ```
 
-The assistant's response will be appended to `prompt.md` after the `# As` marker. Session logs appear in `assistant\monitoring-output\`.
-
----
-
-### Quick Troubleshooting
-
-| Problem | Fix |
-|---------|-----|
-| `'bash' is not recognized` | Install [Git for Windows](https://git-scm.com/) and ensure `bash.exe` is on `PATH` |
-| `'kotlin' is not recognized` | Install Kotlin compiler and add to `PATH` |
-| `docker build failed` | Ensure Docker Desktop is running |
-| `ORKEY not found` | Check `.env` file exists in the working directory |
-| Script hangs on first run | First run downloads all Maven dependencies (~30 sec) |
+The agent will process `prompt.md`, execute tool calls, and append its answer under a `# As` heading. A live log is written to `assistant/monitoring-output/` during execution, and a snapshot of the conversation is saved to `prompt.current.md` after each iteration.
 
 # Us

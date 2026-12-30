@@ -7,7 +7,7 @@ plugins {
 }
 
 group = "ru.fiddlededee.mycopilot"
-version = "1.2.0"
+version = "1.2.2"
 
 repositories {
     mavenCentral()
@@ -35,6 +35,18 @@ dependencies {
     // api — because @Serializable and @LLMDescription are part of public API
     api("org.jetbrains.kotlinx:kotlinx-serialization-json:1.11.0")
     api("ai.koog:agents-core-jvm:1.3.0")
+    
+    // Test dependencies
+    testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.10.2")
+    testImplementation("ai.koog:prompt-executor-dashscope-client-jvm:1.3.0-beta")
+    testImplementation("ai.koog:http-client-ktor-jvm:1.3.0")
+    testImplementation("io.ktor:ktor-client-cio:3.1.1")
+    testImplementation("org.junit.jupiter:junit-jupiter:5.11.4")
+    testRuntimeOnly("org.junit.platform:junit-platform-launcher")
+}
+
+tasks.test {
+    useJUnitPlatform()
 }
 
 publishing {

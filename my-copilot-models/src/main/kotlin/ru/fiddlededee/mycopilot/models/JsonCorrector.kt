@@ -25,7 +25,7 @@ inline fun <reified T> correctJson(
     model: LLModel,
     logger: (String) -> Unit = {}
 ): T? {
-    val json = Json { ignoreUnknownKeys = true; coerceInputValues = true }
+    val json = Json { ignoreUnknownKeys = true; coerceInputValues = true; explicitNulls = false }
 
     try {
         return json.decodeFromString<T>(jsonString)
