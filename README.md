@@ -1,8 +1,6 @@
 **mYcopilot** — the capital Y is a crossroads: three paths from one point. You choose which way to go.
 
-Documentation for this copilot is made with this very copilot.
-
-It is [regenerated](./prepare-for-publishing.sh) from scratch for each version. I believe this is a good approach for many projects — simple or not — because it encourages keeping things understandable.
+Documentation for this copilot is made with this very copilot. It is [regenerated](./prepare-for-publishing.sh) from scratch for each version. I believe this is a good approach for many projects — simple or not — because it encourages keeping things understandable.
 
 The dialogue form of documentation shows how this copilot works. Each question is marked with `# Us` (User), each answer with `# As` (Assistant). Each run of the copilot generates a new assistant answer and the log shows what is happening.
 
